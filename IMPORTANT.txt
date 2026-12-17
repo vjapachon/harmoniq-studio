@@ -1,0 +1,10 @@
+
+Très important : 
+
+Le moteur utilisé dans l’application est celui-ci :
+https://mtg.github.io/essentia.js/
+
+
+
+Et voici le lien vers leur licence :
+https://essentia.upf.edu/licensing_information.html
