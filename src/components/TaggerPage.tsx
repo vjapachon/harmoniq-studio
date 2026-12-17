@@ -59,6 +59,8 @@ export const TaggerPage: React.FC<TaggerPageProps> = ({
   const [applyPct, setApplyPct] = useState(0);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [allowDownloadFallback, setAllowDownloadFallback] = useState(false);
+  const [queuePage, setQueuePage] = useState(1);
+  const [queuePageSize, setQueuePageSize] = useState<100 | 250 | 500>(100);
 
   const isFr = settings.language === 'fr';
   const cfg = settings.renameConfig;
@@ -70,19 +72,39 @@ export const TaggerPage: React.FC<TaggerPageProps> = ({
     });
   }, [tracks, cfg]);
 
-  const actionableCount = evaluatedTracks.filter(
-    ({ track, plan }) => track.renameStatus !== 'applied' && plan.status !== 'already-compliant'
-  ).length;
+  const totalQueuePages = Math.max(1, Math.ceil(evaluatedTracks.length / queuePageSize));
+  const safeQueuePage = Math.min(queuePage, totalQueuePages);
+  const pagedEvaluatedTracks = useMemo(
+    () =>
+      evaluatedTracks.slice(
+        (safeQueuePage - 1) * queuePageSize,
+        safeQueuePage * queuePageSize
+      ),
+    [evaluatedTracks, safeQueuePage, queuePageSize]
+  );
 
-  const missingDirTracks = evaluatedTracks
-    .map((e) => e.track)
-    .filter((t) => t.fileHandle && !t.dirHandle && !t.filePath);
+  const actionableCount = useMemo(
+    () =>
+      evaluatedTracks.filter(
+        ({ track, plan }) => track.renameStatus !== 'applied' && plan.status !== 'already-compliant'
+      ).length,
+    [evaluatedTracks]
+  );
 
-  const readOnlyTracks = evaluatedTracks
-    .map((e) => e.track)
-    .filter((t) => !t.filePath && !t.fileHandle);
+  const missingDirTracks = useMemo(
+    () => evaluatedTracks.map((e) => e.track).filter((t) => t.fileHandle && !t.dirHandle && !t.filePath),
+    [evaluatedTracks]
+  );
 
-  const readOnlyNavTracks = readOnlyTracks.filter((t) => t.source === 'navidrome');
+  const readOnlyTracks = useMemo(
+    () => evaluatedTracks.map((e) => e.track).filter((t) => !t.filePath && !t.fileHandle),
+    [evaluatedTracks]
+  );
+
+  const readOnlyNavTracks = useMemo(
+    () => readOnlyTracks.filter((t) => t.source === 'navidrome'),
+    [readOnlyTracks]
+  );
 
   const [isReResolving, setIsReResolving] = useState(false);
 
@@ -286,51 +308,66 @@ export const TaggerPage: React.FC<TaggerPageProps> = ({
     try {
       const rootHint =
         (settings.navidrome.localRootMapping || settings.serverRoots[0] || '').trim() || undefined;
-      const resp = await fetch('/api/fs/resolve-paths', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rootHint,
-          items: readOnlyNavTracks.map((t) => ({
-            id: t.id,
-            navPath: t.navidromePath || t.originalFilename,
-            title: t.existingTags.title || '',
-            artist: t.existingTags.artist || '',
-            album: t.existingTags.album || '',
-          })),
-        }),
-      });
-      const data = (await resp.json()) as {
-        resolved?: Array<{ id: string; filePath: string | null; foundOnDisk: boolean }>;
-        indexedCount?: number;
-        rootsReport?: string[];
-      };
-      if (!resp.ok) throw new Error((data as { error?: string }).error || 'Resolve failed');
-
+      const RESOLVE_CHUNK = 250;
       let linkedCount = 0;
-      for (const r of data.resolved || []) {
-        if (r.foundOnDisk && r.filePath) {
-          const dir = r.filePath.slice(
-            0,
-            Math.max(r.filePath.lastIndexOf('/'), r.filePath.lastIndexOf('\\'))
-          );
-          onUpdateTrack(r.id, {
-            filePath: r.filePath,
-            directoryPath: dir,
-            renameStatus: 'pending',
-            applyMessage: undefined,
-          });
-          linkedCount++;
+      let indexedCount = 0;
+      let rootsReport: string[] = [];
+
+      for (let i = 0; i < readOnlyNavTracks.length; i += RESOLVE_CHUNK) {
+        const chunk = readOnlyNavTracks.slice(i, i + RESOLVE_CHUNK);
+        setStatusNotice(
+          isFr
+            ? `Recherche sur disque : ${Math.min(i + chunk.length, readOnlyNavTracks.length)} / ${readOnlyNavTracks.length} piste(s)...`
+            : `Scanning disk roots: ${Math.min(i + chunk.length, readOnlyNavTracks.length)} / ${readOnlyNavTracks.length} track(s)...`
+        );
+        const resp = await fetch('/api/fs/resolve-paths', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rootHint,
+            items: chunk.map((t) => ({
+              id: t.id,
+              navPath: t.navidromePath || t.originalFilename,
+              title: t.existingTags.title || '',
+              artist: t.existingTags.artist || '',
+              album: t.existingTags.album || '',
+            })),
+          }),
+        });
+        const data = (await resp.json()) as {
+          resolved?: Array<{ id: string; filePath: string | null; foundOnDisk: boolean }>;
+          indexedCount?: number;
+          rootsReport?: string[];
+        };
+        if (!resp.ok) throw new Error((data as { error?: string }).error || 'Resolve failed');
+        indexedCount = data.indexedCount || indexedCount;
+        rootsReport = data.rootsReport || rootsReport;
+
+        for (const r of data.resolved || []) {
+          if (r.foundOnDisk && r.filePath) {
+            const dir = r.filePath.slice(
+              0,
+              Math.max(r.filePath.lastIndexOf('/'), r.filePath.lastIndexOf('\\'))
+            );
+            onUpdateTrack(r.id, {
+              filePath: r.filePath,
+              directoryPath: dir,
+              renameStatus: 'pending',
+              applyMessage: undefined,
+            });
+            linkedCount++;
+          }
         }
       }
+
       setStatusNotice(
         isFr
           ? linkedCount > 0
-            ? `${linkedCount} piste(s) reliée(s) sur disque (${data.indexedCount || 0} fichiers indexés). Vous pouvez maintenant appliquer les tags & le renommage.`
-            : `Aucune correspondance supplémentaire trouvée (${data.indexedCount || 0} fichiers indexés dans ${data.rootsReport?.join(', ') || 'les dossiers montés'}). Utilisez « Lier dossier » sur la piste.`
+            ? `${linkedCount} piste(s) reliée(s) sur disque (${indexedCount} fichiers indexés). Vous pouvez maintenant appliquer les tags & le renommage.`
+            : `Aucune correspondance supplémentaire trouvée (${indexedCount} fichiers indexés dans ${rootsReport.join(', ') || 'les dossiers montés'}). Utilisez « Valider dossier SSD » pour pointer le dossier.`
           : linkedCount > 0
-          ? `Linked ${linkedCount} track(s) on local disk (${data.indexedCount || 0} indexed).`
-          : `No additional matches found (${data.indexedCount || 0} indexed). Use "Link Folder" on the track row.`
+          ? `Linked ${linkedCount} track(s) on local disk (${indexedCount} indexed).`
+          : `No additional matches found (${indexedCount} indexed). Use "Link SSD Folder" to select the folder.`
       );
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : 'Disk resolution failed');
@@ -895,7 +932,7 @@ export const TaggerPage: React.FC<TaggerPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 text-xs">
-                {evaluatedTracks.map(({ track, plan }) => {
+                {pagedEvaluatedTracks.map(({ track, plan }) => {
                   const isPlaying = activeTrackId === track.id;
                   const status = track.renameStatus === 'applied' ? 'applied' : track.renameStatus === 'error' ? 'error' : plan.status;
                   const skipInfo = track.source !== 'reference' ? matchesSkipRule(track, settings.skipProcessed) : { matched: false, reason: '' };
@@ -992,11 +1029,18 @@ export const TaggerPage: React.FC<TaggerPageProps> = ({
 
                       <td className="py-2.5 px-3 max-w-[260px]">
                         <div className="text-slate-200 truncate">
-                          {plan.proposedTags.artist} — {plan.proposedTags.title}
+                          {plan.proposedTags.artist
+                            ? `${plan.proposedTags.artist} — ${plan.proposedTags.title || track.originalFilename}`
+                            : plan.proposedTags.title || track.originalFilename}
                         </div>
                         <div className="text-[11px] text-slate-400 truncate">
-                          {plan.proposedTags.album} {plan.proposedTags.year ? `(${plan.proposedTags.year})` : ''} ·{' '}
-                          {plan.proposedTags.genre || '—'}
+                          {[
+                            plan.proposedTags.album,
+                            plan.proposedTags.year ? `(${plan.proposedTags.year})` : '',
+                            plan.proposedTags.genre,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || '—'}
                         </div>
                       </td>
 
@@ -1100,6 +1144,48 @@ export const TaggerPage: React.FC<TaggerPageProps> = ({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {evaluatedTracks.length > 100 && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-mono">
+            <span>
+              {(safeQueuePage - 1) * queuePageSize + 1}–
+              {Math.min(safeQueuePage * queuePageSize, evaluatedTracks.length)} /{' '}
+              {evaluatedTracks.length} {isFr ? 'pistes affichées' : 'shown'}
+            </span>
+            <div className="flex items-center gap-2">
+              <select
+                value={queuePageSize}
+                onChange={(e) => {
+                  setQueuePageSize(Number(e.target.value) as 100 | 250 | 500);
+                  setQueuePage(1);
+                }}
+                className="px-2 py-1 rounded bg-[#0B0E14] border border-slate-800 text-slate-200 text-xs"
+              >
+                <option value={100}>100 / page</option>
+                <option value={250}>250 / page</option>
+                <option value={500}>500 / page</option>
+              </select>
+              <button
+                type="button"
+                disabled={safeQueuePage <= 1}
+                onClick={() => setQueuePage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+              >
+                ‹
+              </button>
+              <span>
+                {safeQueuePage} / {totalQueuePages}
+              </span>
+              <button
+                type="button"
+                disabled={safeQueuePage >= totalQueuePages}
+                onClick={() => setQueuePage((p) => Math.min(totalQueuePages, p + 1))}
+                className="px-2.5 py-1 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+              >
+                ›
+              </button>
+            </div>
           </div>
         )}
       </section>

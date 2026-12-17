@@ -168,6 +168,14 @@ export async function decodeTrackAudioBuffer(
   } else if (track.fileHandle) {
     sourceUsed = `FileSystemHandle (${track.originalFilename})`;
     log(`Reading ${sourceUsed}`);
+    const handlePerm = track.fileHandle as FileSystemFileHandle & {
+      queryPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+      requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+    };
+    const curRead = await handlePerm.queryPermission?.({ mode: 'read' });
+    if (curRead && curRead !== 'granted' && typeof handlePerm.requestPermission === 'function') {
+      await handlePerm.requestPermission({ mode: 'read' });
+    }
     const file = await track.fileHandle.getFile();
     arrayBuffer = await file.arrayBuffer();
   } else {

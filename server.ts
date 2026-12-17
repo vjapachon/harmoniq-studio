@@ -108,7 +108,7 @@ async function callSubsonic(
   const response = await fetch(target, {
     method: 'GET',
     headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(45000),
   });
   if (!response.ok) {
     throw new Error(`Navidrome responded with HTTP ${response.status}`);
@@ -413,7 +413,7 @@ async function startServer() {
     try {
       const cfg = resolveNavidromeConfig(req.body?.config);
       const type = String(req.body?.type || 'alphabeticalByName');
-      const size = String(req.body?.size || '100');
+      const size = String(req.body?.size || '500');
       const offset = String(req.body?.offset || '0');
       const sub = await callSubsonic(cfg, 'getAlbumList2.view', { type, size, offset });
       const albums = ((sub.albumList2 as { album?: unknown[] })?.album) || [];
@@ -440,9 +440,9 @@ async function startServer() {
       const query = String(req.body?.query || '');
       const sub = await callSubsonic(cfg, 'search3.view', {
         query,
-        songCount: String(req.body?.songCount || 150),
-        albumCount: '25',
-        artistCount: '20',
+        songCount: String(req.body?.songCount || 1500),
+        albumCount: '200',
+        artistCount: '100',
       });
       const result = (sub.searchResult3 as { song?: unknown[]; album?: unknown[]; artist?: unknown[] }) || {};
       res.json({
@@ -614,52 +614,38 @@ async function startServer() {
       };
 
       const seen = new Set<string>();
-      const collected: Array<{
-        filePath: string;
-        filename: string;
-        extension: string;
-        directoryPath: string;
-        tags: Awaited<ReturnType<typeof readAudioTagsFromPath>>;
-      }> = [];
+      const candidatePaths: string[] = [];
+      const MAX_FILES = 10000;
 
-      const MAX_FILES = 2500;
-
-      const addAudioFile = async (fullPath: string) => {
-        if (collected.length >= MAX_FILES) return;
+      const queueAudioPath = (fullPath: string) => {
+        if (candidatePaths.length >= MAX_FILES) return;
         const normKey = process.platform === 'win32' ? fullPath.toLowerCase() : fullPath;
         if (seen.has(normKey)) return;
         const ext = path.extname(fullPath).toLowerCase();
         if (!SUPPORTED_EXTENSIONS.has(ext)) return;
         seen.add(normKey);
-        const tags = await readAudioTagsFromPath(fullPath);
-        collected.push({
-          filePath: fullPath,
-          filename: path.basename(fullPath),
-          extension: ext,
-          directoryPath: path.dirname(fullPath),
-          tags,
-        });
+        candidatePaths.push(fullPath);
       };
 
       for (const fp of filePaths) {
         const check = isPathAllowed(fp);
         if (check.allowed && fs.existsSync(check.resolved)) {
-          await addAudioFile(check.resolved);
+          queueAudioPath(check.resolved);
         }
       }
 
       const walkDir = async (dir: string) => {
-        if (collected.length >= MAX_FILES) return;
+        if (candidatePaths.length >= MAX_FILES) return;
         const entries = await fs.promises.readdir(dir, { withFileTypes: true });
         entries.sort((a, b) => a.name.localeCompare(b.name));
         for (const entry of entries) {
           if (entry.name.startsWith('.')) continue;
-          if (collected.length >= MAX_FILES) break;
+          if (candidatePaths.length >= MAX_FILES) break;
           const full = path.join(dir, entry.name);
           if (entry.isDirectory()) {
             await walkDir(full);
           } else if (entry.isFile()) {
-            await addAudioFile(full);
+            queueAudioPath(full);
           }
         }
       };
@@ -674,6 +660,35 @@ async function startServer() {
           await walkDir(check.resolved);
         }
       }
+
+      // Read metadata concurrently (16 in parallel) so 1,000+ track folders finish rapidly
+      const collected: Array<{
+        filePath: string;
+        filename: string;
+        extension: string;
+        directoryPath: string;
+        tags: Awaited<ReturnType<typeof readAudioTagsFromPath>>;
+      }> = new Array(candidatePaths.length);
+
+      let cursor = 0;
+      const workerCount = Math.min(16, Math.max(1, candidatePaths.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= candidatePaths.length) break;
+            const fullPath = candidatePaths[idx];
+            const tags = await readAudioTagsFromPath(fullPath);
+            collected[idx] = {
+              filePath: fullPath,
+              filename: path.basename(fullPath),
+              extension: path.extname(fullPath).toLowerCase(),
+              directoryPath: path.dirname(fullPath),
+              tags,
+            };
+          }
+        })
+      );
 
       res.json({ files: collected });
     } catch (err) {
@@ -733,6 +748,30 @@ async function startServer() {
     const stripTrackNum = (s: string) =>
       s.replace(/^\s*(?:(?:\d{1,3}|\[\d{1,3}\])[\s._-]+)+/, '').trim();
 
+    const stripDjMetadata = (s: string) => {
+      let t = (s || '').trim();
+      const cam = '(?:1[0-2]|[1-9])[ABab]';
+      const bpm = '(?:[4-9]\\d|1\\d{2}|2[0-3]\\d)(?:[.,]\\d{1,2})?';
+      const eng = '(?:E(?:10|[1-9])|Energy\\s*(?:10|[1-9])(?:\\s*\\/\\s*10)?)';
+      for (let i = 0; i < 4; i++) {
+        const prev = t;
+        t = stripTrackNum(t);
+        t = t
+          .replace(new RegExp(`^[\\[\\(]\\s*${cam}[^\\]\\)]*[\\]\\)]\\s*[-–_|]*\\s*`, 'i'), '')
+          .replace(new RegExp(`^${cam}\\s*[-–_|\\s]+\\s*${bpm}(?:\\s*bpm)?(?:\\s*[-–_|\\s]+${eng})?(?:\\s*[-–_|]+\\s*|\\s+)`, 'i'), '')
+          .replace(new RegExp(`^${bpm}(?:\\s*bpm)?\\s*[-–_|\\s]+\\s*${cam}(?:\\s*[-–_|\\s]+${eng})?(?:\\s*[-–_|]+\\s*|\\s+)`, 'i'), '')
+          .replace(new RegExp(`^${cam}\\s*[-–_|]+\\s*`, 'i'), '')
+          .replace(new RegExp(`^${bpm}\\s*bpm\\s*[-–_|]+\\s*`, 'i'), '')
+          .replace(new RegExp(`^${eng}\\s*[-–_|]+\\s*`, 'i'), '')
+          .replace(new RegExp(`\\s*[-–_|]*\\s*[\\[\\(][^\\]\\)]*${cam}[^\\]\\)]*[\\]\\)]\\s*$`, 'i'), '')
+          .replace(new RegExp(`\\s*[-–_|]+\\s*${cam}\\s*[-–_|\\s]+${bpm}(?:\\s*bpm)?(?:\\s*[-–_|\\s]+${eng})?\\s*$`, 'i'), '')
+          .trim();
+        t = stripTrackNum(t);
+        if (t === prev) break;
+      }
+      return t;
+    };
+
     const pushToMap = (map: Map<string, string[]>, key: string, value: string) => {
       if (!key) return;
       const list = map.get(key);
@@ -752,7 +791,7 @@ async function startServer() {
 
     const ensureIndex = async (): Promise<LibraryDiskIndex> => {
       const cacheKey = candidateRoots.join('|');
-      if (cachedFileIndex && cachedIndexKey === cacheKey && Date.now() - cachedIndexAt < 45000) {
+      if (cachedFileIndex && cachedIndexKey === cacheKey && Date.now() - cachedIndexAt < 300000) {
         return cachedFileIndex;
       }
       const fileIndex = new Map<string, string[]>();
@@ -822,9 +861,17 @@ async function startServer() {
                 pushToMap(fileIndex, `any:${baseAlpha}`, full);
               }
 
-              const strippedAlpha = normAlpha(stripTrackNum(baseNoExt));
+              const strippedClean = stripDjMetadata(baseNoExt);
+              const strippedAlpha = normAlpha(strippedClean);
               if (strippedAlpha && strippedAlpha.length >= 3) {
                 pushToMap(strippedTitleIndex, strippedAlpha, full);
+              }
+              const dashPos = strippedClean.indexOf(' - ');
+              if (dashPos > 0 && dashPos < strippedClean.length - 3) {
+                const rhsAlpha = normAlpha(strippedClean.slice(dashPos + 3));
+                if (rhsAlpha && rhsAlpha.length >= 4) {
+                  pushToMap(strippedTitleIndex, rhsAlpha, full);
+                }
               }
 
               filesInDir.push(full);
@@ -915,6 +962,28 @@ async function startServer() {
       return score;
     };
 
+    const quickMetaCache = new Map<
+      string,
+      { tAlpha: string; aAlpha: string; albAlpha: string } | null
+    >();
+
+    const readQuickMetaCached = async (cand: string) => {
+      if (quickMetaCache.has(cand)) return quickMetaCache.get(cand) || null;
+      try {
+        const meta = await mm.parseFile(cand, { duration: false, skipCovers: true });
+        const val = {
+          tAlpha: normAlpha(meta.common.title || ''),
+          aAlpha: normAlpha(meta.common.artist || meta.common.artists?.join(' ') || ''),
+          albAlpha: normAlpha(meta.common.album || ''),
+        };
+        quickMetaCache.set(cand, val);
+        return val;
+      } catch {
+        quickMetaCache.set(cand, null);
+        return null;
+      }
+    };
+
     const matchByAudioMetadata = async (
       candidates: string[],
       titleAlpha: string,
@@ -925,33 +994,31 @@ async function startServer() {
       let bestMatch: string | null = null;
       let bestScore = 0;
 
-      for (const cand of candidates.slice(0, 25)) {
-        try {
-          const meta = await mm.parseFile(cand, { duration: false, skipCovers: true });
-          const tAlpha = normAlpha(meta.common.title || '');
-          const aAlpha = normAlpha(meta.common.artist || meta.common.artists?.join(' ') || '');
-          const albAlpha = normAlpha(meta.common.album || '');
+      const slice = candidates.slice(0, 25);
+      const metas = await Promise.all(slice.map((cand) => readQuickMetaCached(cand)));
 
-          let score = 0;
-          if (titleAlpha && tAlpha) {
-            if (tAlpha === titleAlpha) score += 100;
-            else if (tAlpha.includes(titleAlpha) || titleAlpha.includes(tAlpha)) score += 45;
-          }
-          if (artistAlpha && aAlpha) {
-            if (aAlpha === artistAlpha || aAlpha.includes(artistAlpha) || artistAlpha.includes(aAlpha)) {
-              score += 60;
-            }
-          }
-          if (albumAlpha && albAlpha && (albAlpha === albumAlpha || albAlpha.includes(albumAlpha))) {
-            score += 30;
-          }
+      for (let i = 0; i < slice.length; i++) {
+        const parsed = metas[i];
+        if (!parsed) continue;
+        const { tAlpha, aAlpha, albAlpha } = parsed;
 
-          if (score > bestScore && score >= 90) {
-            bestScore = score;
-            bestMatch = cand;
+        let score = 0;
+        if (titleAlpha && tAlpha) {
+          if (tAlpha === titleAlpha) score += 100;
+          else if (tAlpha.includes(titleAlpha) || titleAlpha.includes(tAlpha)) score += 45;
+        }
+        if (artistAlpha && aAlpha) {
+          if (aAlpha === artistAlpha || aAlpha.includes(artistAlpha) || artistAlpha.includes(aAlpha)) {
+            score += 60;
           }
-        } catch {
-          // Ignore unreadable metadata during tie-break
+        }
+        if (albumAlpha && albAlpha && (albAlpha === albumAlpha || albAlpha.includes(albumAlpha))) {
+          score += 30;
+        }
+
+        if (score > bestScore && score >= 90) {
+          bestScore = score;
+          bestMatch = slice[i];
         }
       }
       return bestMatch;
@@ -961,7 +1028,8 @@ async function startServer() {
 
     for (const item of items) {
       const raw = (item.navPath || '').trim().normalize('NFC');
-      const titleAlpha = normAlpha(item.title || '');
+      const cleanedTitle = stripDjMetadata(item.title || '');
+      const titleAlpha = normAlpha(cleanedTitle || item.title || '');
       const artistAlpha = normAlpha(item.artist || '');
       const albumAlpha = normAlpha(item.album || '');
       let found: string | null = null;
@@ -1049,7 +1117,7 @@ async function startServer() {
               for (const d of idx.dirIndex.get(`da:${albumAlpha}`) || []) candidateDirs.add(d);
             }
 
-            const strippedNavAlpha = normAlpha(stripTrackNum(baseNoExt));
+            const strippedNavAlpha = normAlpha(stripDjMetadata(baseNoExt));
             const sortedDirs = Array.from(candidateDirs).sort((a, b) => {
               const sa = scoreCandidateByAncestors(path.join(a, baseName), navDirParts, albumAlpha, artistAlpha);
               const sb = scoreCandidateByAncestors(path.join(b, baseName), navDirParts, albumAlpha, artistAlpha);
@@ -1063,7 +1131,7 @@ async function startServer() {
               const nameMatches = filesInDir.filter((f) => {
                 const fb = path.basename(f, path.extname(f));
                 const fbAlpha = normAlpha(fb);
-                const fbStripped = normAlpha(stripTrackNum(fb));
+                const fbStripped = normAlpha(stripDjMetadata(fb));
                 if (strippedNavAlpha && fbStripped === strippedNavAlpha) return true;
                 if (titleAlpha && fbStripped === titleAlpha) return true;
                 if (titleAlpha && titleAlpha.length >= 4 && fbAlpha.includes(titleAlpha)) return true;
@@ -1094,10 +1162,14 @@ async function startServer() {
 
           // Fallback 5: Library-wide stripped title lookup verified by ancestor folder or embedded tags
           if (!found) {
-            const strippedFileLookup = normAlpha(stripTrackNum(baseNoExt));
+            const strippedFileLookup = normAlpha(stripDjMetadata(baseNoExt));
+            const artistTitleLookup =
+              artistAlpha && titleAlpha ? `${artistAlpha}${titleAlpha}` : '';
             const lookupKeys = Array.from(
               new Set(
-                [titleAlpha, strippedFileLookup].filter((k) => k && k.length >= 5)
+                [strippedFileLookup, artistTitleLookup, titleAlpha].filter(
+                  (k) => k && k.length >= 5
+                )
               )
             );
             const hasRealParent =
@@ -1108,17 +1180,25 @@ async function startServer() {
             for (const lookupKey of lookupKeys) {
               const titleMatches = idx.strippedTitleIndex.get(lookupKey) || [];
               if (titleMatches.length === 0) continue;
+              const ranked = titleMatches
+                .map((m) => ({
+                  path: m,
+                  score: scoreCandidateByAncestors(m, navDirParts, albumAlpha, artistAlpha),
+                }))
+                .sort((a, b) => b.score - a.score);
+
               if (
-                titleMatches.length === 1 &&
+                ranked.length === 1 &&
                 (!hasRealParent ||
                   !artistAlpha ||
-                  scoreCandidateByAncestors(titleMatches[0], navDirParts, albumAlpha, artistAlpha) > 0)
+                  ranked[0].score > 0 ||
+                  lookupKey === strippedFileLookup)
               ) {
-                found = titleMatches[0];
+                found = ranked[0].path;
                 break;
               }
               const tagWinner = await matchByAudioMetadata(
-                titleMatches,
+                ranked.map((r) => r.path),
                 titleAlpha || lookupKey,
                 artistAlpha,
                 albumAlpha
@@ -1127,15 +1207,28 @@ async function startServer() {
                 found = tagWinner;
                 break;
               }
+              // Untagged WAV / duplicate fallback: pick highest-ranked library copy when full stripped filename or artist+title matches
+              if (lookupKey === strippedFileLookup || lookupKey === artistTitleLookup || ranked[0].score > 0) {
+                found = ranked[0].path;
+                break;
+              }
             }
           }
         }
       } else if (titleAlpha && titleAlpha.length >= 4 && candidateRoots.length > 0) {
         // Navidrome path missing entirely: match by title + artist/album via index + embedded tags
         const idx = await ensureIndex();
-        const titleMatches = idx.strippedTitleIndex.get(titleAlpha) || [];
-        if (titleMatches.length > 0) {
-          found = await matchByAudioMetadata(titleMatches, titleAlpha, artistAlpha, albumAlpha);
+        const artistTitleLookup = artistAlpha ? `${artistAlpha}${titleAlpha}` : '';
+        const titleMatches =
+          (artistTitleLookup ? idx.strippedTitleIndex.get(artistTitleLookup) : undefined) ||
+          idx.strippedTitleIndex.get(titleAlpha) ||
+          [];
+        if (titleMatches.length === 1) {
+          found = titleMatches[0];
+        } else if (titleMatches.length > 1) {
+          found =
+            (await matchByAudioMetadata(titleMatches, titleAlpha, artistAlpha, albumAlpha)) ||
+            titleMatches[0];
         }
       }
 

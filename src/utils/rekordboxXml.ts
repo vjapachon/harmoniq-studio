@@ -38,7 +38,7 @@ export function generateRekordboxXml(tracks: AudioTrackItem[], playlistName = 'H
 
       const tempoTag = `      <TEMPO Inizio="0.000" Bpm="${bpm}" Metro="4/4" Battito="1" />`;
 
-      return `    <TRACK TrackID="${trackId}" Name="${escapeXml(tags.title || t.originalFilename)}" Artist="${escapeXml(tags.artist || 'Unknown')}" Album="${escapeXml(tags.album || '')}" Genre="${escapeXml(tags.genre || '')}" Kind="${escapeXml(t.formatLabel)}" TotalTime="${Math.round(t.duration || t.analysis?.duration || 0)}" TrackNumber="${escapeXml(tags.trackNumber || '1')}" Year="${escapeXml(tags.year || '')}" AverageBpm="${bpm}" Tonality="${escapeXml(tonality)}" Comments="${escapeXml(tags.comment || '')}" Location="${escapeXml(locationUri)}">
+      return `    <TRACK TrackID="${trackId}" Name="${escapeXml(tags.title || t.originalFilename)}" Artist="${escapeXml(tags.artist || '')}" Album="${escapeXml(tags.album || '')}" Genre="${escapeXml(tags.genre || '')}" Kind="${escapeXml(t.formatLabel)}" TotalTime="${Math.round(t.duration || t.analysis?.duration || 0)}" TrackNumber="${escapeXml(tags.trackNumber || '')}" Year="${escapeXml(tags.year || '')}" AverageBpm="${bpm}" Tonality="${escapeXml(tonality)}" Comments="${escapeXml(tags.comment || '')}" Location="${escapeXml(locationUri)}">
 ${tempoTag}
 ${cueMarks}
     </TRACK>`;

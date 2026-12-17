@@ -16,6 +16,21 @@ export function sanitizeSegment(raw: string): string {
     .replace(/[. ]+$/, '');
 }
 
+const PLACEHOLDER_TAG_RE =
+  /^(\[?\s*(?:unknown(?:\s+(?:artist|album|title|genre))?|artiste?\s+inconnu|album\s+inconnu)\s*\]?|<unknown>)$/i;
+
+export function isPlaceholderTagValue(raw?: string): boolean {
+  const s = (raw || '').trim();
+  if (!s) return true;
+  return PLACEHOLDER_TAG_RE.test(s);
+}
+
+export function sanitizePlaceholderTag(raw?: string): string {
+  const s = (raw || '').trim();
+  if (!s || PLACEHOLDER_TAG_RE.test(s)) return '';
+  return s;
+}
+
 const CAMELOT_SRC = '(?:1[0-2]|[1-9])[ABab]';
 const BPM_SRC = '(?:[4-9]\\d|1\\d{2}|2[0-3]\\d)(?:[.,]\\d{1,2})?';
 const ENERGY_SRC = '(?:E(?:10|[1-9])|Energy\\s*(?:10|[1-9])(?:\\s*\\/\\s*10)?)';
@@ -63,8 +78,16 @@ export function parseKeyAndBpmFromText(raw: string): ParsedKeyBpmResult {
       )
     );
     if (leadTrackWithKey) {
-      if (!foundTrack) foundTrack = leadTrackWithKey[1];
+      const n = parseInt(leadTrackWithKey[1], 10);
+      if (!foundTrack && n > 0) foundTrack = leadTrackWithKey[1];
       text = text.slice(leadTrackWithKey[0].length).trim();
+    }
+
+    // 1b. Strip empty leading track/id placeholders like "01 - 00 - Artist - Title" or "00 - Artist - Title"
+    const leadZeroSlot = text.match(/^0{1,3}\s*[-–_|]+\s*/);
+    if (leadZeroSlot) {
+      text = text.slice(leadZeroSlot[0].length).trim();
+      continue;
     }
 
     // 2. Leading bracketed Key+BPM(+Energy) or Key/BPM/Energy: "[8A - 124 - E7] ", "(8A 124 BPM) ", "[8A] ", "(124 BPM) ", "[E7]"
@@ -463,18 +486,42 @@ export function computeMergedTags(
 
   const baseNameNoExt = track.originalFilename.replace(/\.[^.]+$/, '');
   const parsedFile = parseKeyAndBpmFromText(baseNameNoExt);
-  const parsedExistingTitle = cleanMixed ? parseKeyAndBpmFromText(existing.title || '') : null;
-  const parsedExistingArtist = cleanMixed ? parseKeyAndBpmFromText(existing.artist || '') : null;
 
-  const cleanedExistingTitle =
-    cleanMixed && existing.title?.trim()
-      ? parsedExistingTitle?.cleaned || existing.title.trim()
-      : (existing.title || '').trim();
+  const rawTitleTag = sanitizePlaceholderTag(existing.title);
+  const rawArtistTag = sanitizePlaceholderTag(existing.artist);
+  const rawAlbumTag = sanitizePlaceholderTag(existing.album);
+  const rawGenreTag = sanitizePlaceholderTag(existing.genre);
+
+  const rawTrackIdTag = (existing.trackId || '').trim();
+  const isNavDbHash =
+    Boolean(track.navidromeId && rawTrackIdTag === track.navidromeId) ||
+    (track.source === 'navidrome' && /^[A-Za-z0-9]{20,24}$/.test(rawTrackIdTag));
+  const cleanExistingTrackId = isNavDbHash ? '' : rawTrackIdTag;
+
+  const rawTrackNum = (existing.trackNumber || '').trim();
+  const cleanExistingTrackNum = /^0+$/.test(rawTrackNum) ? '' : rawTrackNum;
+
+  const parsedExistingTitle = cleanMixed ? parseKeyAndBpmFromText(rawTitleTag) : null;
+  const parsedExistingArtist = cleanMixed ? parseKeyAndBpmFromText(rawArtistTag) : null;
+
+  let cleanedExistingTitle =
+    cleanMixed && rawTitleTag
+      ? parsedExistingTitle?.cleaned || rawTitleTag
+      : rawTitleTag;
 
   const cleanedExistingArtist =
-    cleanMixed && existing.artist?.trim()
-      ? parsedExistingArtist?.cleaned || existing.artist.trim()
-      : (existing.artist || '').trim();
+    cleanMixed && rawArtistTag
+      ? parsedExistingArtist?.cleaned || rawArtistTag
+      : rawArtistTag;
+
+  // If title came from filename like "Phobium - Live At Sommeroya 2012" while artist was [Unknown Artist], split them cleanly
+  let inferredArtistFromTitle = '';
+  if (!cleanedExistingArtist && parsedExistingTitle?.inferredArtist && parsedExistingTitle?.inferredTitle) {
+    inferredArtistFromTitle = sanitizePlaceholderTag(parsedExistingTitle.inferredArtist);
+    if (inferredArtistFromTitle) {
+      cleanedExistingTitle = parsedExistingTitle.inferredTitle;
+    }
+  }
 
   const artistMatchesInferred =
     Boolean(cleanedExistingArtist && parsedFile.inferredArtist) &&
@@ -487,17 +534,17 @@ export function computeMergedTags(
     : baseNameNoExt;
 
   const fallbackArtist =
-    cleanMixed && !cleanedExistingArtist && !cleanedExistingTitle && parsedFile.inferredArtist
-      ? parsedFile.inferredArtist
-      : 'Unknown Artist';
+    cleanMixed && !cleanedExistingArtist
+      ? inferredArtistFromTitle || sanitizePlaceholderTag(parsedFile.inferredArtist)
+      : '';
 
   const merged: TagMetadata = {
     title: pick(cleanedExistingTitle, fallbackTitle),
     artist: pick(cleanedExistingArtist, fallbackArtist),
-    album: pick(existing.album, 'Single'),
+    album: pick(rawAlbumTag, ''),
     year: pick(existing.year, ''),
-    trackNumber: pick(existing.trackNumber, parsedFile.trackNumber || '01'),
-    trackId: pick(existing.trackId, track.navidromeId || track.id.slice(0, 8)),
+    trackNumber: pick(cleanExistingTrackNum, parsedFile.trackNumber || ''),
+    trackId: pick(cleanExistingTrackId, ''),
     bpm: pick(existing.bpm, scannedBpm || parsedFile.bpm),
     initialKey: pick(
       existing.initialKey,
@@ -511,7 +558,7 @@ export function computeMergedTags(
         (existing.initialKey ? toCamelot(existing.initialKey, '').camelot : '') ||
         parsedFile.camelot
     ),
-    genre: pick(existing.genre, a?.primaryGenre || ''),
+    genre: pick(rawGenreTag, a?.primaryGenre || ''),
     mood: pick(existing.mood, moodStr),
     comment: pick(existing.comment, scannedComment),
     energy: pick(existing.energy, (a?.energyScore ? String(a.energyScore) : '') || parsedFile.energy || ''),
@@ -527,37 +574,39 @@ export function formatFilenameFromTemplate(
 ): string {
   const padTrack = (val: string) => {
     const n = parseInt(val, 10);
-    if (!Number.isFinite(n) || n <= 0) return '00';
+    if (!Number.isFinite(n) || n <= 0) return '';
     return String(n).padStart(config.trackPadding, '0');
   };
 
   const formatBpm = (val: string) => {
     const n = parseFloat(val);
-    if (!Number.isFinite(n) || n <= 0) return '000';
+    if (!Number.isFinite(n) || n <= 0) return '';
     return config.bpmRound === 'decimal' ? n.toFixed(1) : String(Math.round(n)).padStart(3, '0');
   };
 
   const cleanMixed = config.dedupeKeyBpmInName !== false;
-  const rawTitle = tags.title || track.originalFilename.replace(/\.[^.]+$/, '');
+  const rawTitle = sanitizePlaceholderTag(tags.title) || track.originalFilename.replace(/\.[^.]+$/, '');
   const cleanTitle = cleanMixed ? stripKeyAndBpmFromText(rawTitle) : rawTitle;
-  const cleanArtist = cleanMixed && tags.artist ? stripKeyAndBpmFromText(tags.artist) : tags.artist;
+  const rawArtist = sanitizePlaceholderTag(tags.artist);
+  const cleanArtist = cleanMixed && rawArtist ? stripKeyAndBpmFromText(rawArtist) : rawArtist;
+  const cleanAlbum = sanitizePlaceholderTag(tags.album);
 
-  const camStr = tags.camelotKey && tags.camelotKey !== '--' ? tags.camelotKey : tags.initialKey || '00X';
+  const camStr = tags.camelotKey && tags.camelotKey !== '--' ? tags.camelotKey : tags.initialKey || '';
   const bpmStr = formatBpm(tags.bpm);
-  const energyStr = tags.energy ? `E${tags.energy}` : 'E5';
+  const energyStr = tags.energy ? `E${tags.energy}` : '';
 
   const tokenMap: Record<string, string> = {
     '{camelot}': camStr,
-    '{key}': tags.initialKey || tags.camelotKey || 'UnknownKey',
+    '{key}': tags.initialKey || tags.camelotKey || '',
     '{bpm}': bpmStr,
     '{track}': padTrack(tags.trackNumber),
-    '{id}': tags.trackId || track.id.slice(0, 8),
-    '{artist}': cleanArtist || 'Unknown Artist',
-    '{album}': tags.album || 'Single',
-    '{year}': tags.year || '0000',
+    '{id}': (tags.trackId || '').trim(),
+    '{artist}': cleanArtist,
+    '{album}': cleanAlbum,
+    '{year}': (tags.year || '').trim(),
     '{title}': cleanTitle || rawTitle,
-    '{genre}': tags.genre || 'Electronic',
-    '{mood}': tags.mood || 'Neutral',
+    '{genre}': sanitizePlaceholderTag(tags.genre),
+    '{mood}': (tags.mood || '').trim(),
     '{energy}': energyStr,
   };
 
@@ -567,7 +616,7 @@ export function formatFilenameFromTemplate(
   }
 
   // If template places {camelot}/{bpm} in the name, remove any secondary repeated "Key - BPM" block
-  if (cleanMixed && (config.template.includes('{camelot}') || config.template.includes('{bpm}'))) {
+  if (cleanMixed && camStr && bpmStr && (config.template.includes('{camelot}') || config.template.includes('{bpm}'))) {
     const camEsc = camStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const bpmEsc = bpmStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const dupPairRegex = new RegExp(
@@ -585,7 +634,7 @@ export function formatFilenameFromTemplate(
   }
 
   // Dedupe repeated Energy token if {energy} is in template
-  if (cleanMixed && config.template.includes('{energy}')) {
+  if (cleanMixed && energyStr && config.template.includes('{energy}')) {
     const energyEsc = energyStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const dupEnergyRegex = new RegExp(
       `(?:^|\\s*[-–_|]+\\s*)${energyEsc}(?=\\s*[-–_|]+\\s*|\\s|$)`,
@@ -603,9 +652,9 @@ export function formatFilenameFromTemplate(
 
   // Collapse repeated separators when optional tokens are empty
   result = result
-    .replace(/\s*-\s*-\s*/g, ' - ')
+    .replace(/(?:\s*[-–_|]\s*){2,}/g, ' - ')
     .replace(/\s+/g, ' ')
-    .replace(/^[\s\-_.]+|[\s\-_.]+$/g, '')
+    .replace(/^[\s\-–_|.]+|[\s\-–_|.]+$/g, '')
     .trim();
 
   if (!result) {

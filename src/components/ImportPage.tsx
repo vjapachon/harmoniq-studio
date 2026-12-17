@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   CheckSquare,
@@ -24,7 +24,7 @@ import { formatDuration, isSupportedAudioFile, parseLocalFileToTrack } from '../
 import { REFERENCE_PRESETS, synthesizeReferenceWavFile } from '../utils/referenceAudio';
 import { toCamelot } from '../utils/camelot';
 import { linkTracksFromDirectoryHandle } from '../utils/folderLinker';
-import { matchesSkipRule } from '../utils/renamer';
+import { matchesSkipRule, sanitizePlaceholderTag } from '../utils/renamer';
 
 interface ImportPageProps {
   settings: AppSettings;
@@ -142,6 +142,13 @@ export const ImportPage: React.FC<ImportPageProps> = ({
   const [selectedServerDirs, setSelectedServerDirs] = useState<Set<string>>(new Set());
   const [selectedServerFiles, setSelectedServerFiles] = useState<Set<string>>(new Set());
 
+  // Responsive pagination for 1000+ track playlists & folders (selection & batch actions still apply to ALL items)
+  const [navSongPage, setNavSongPage] = useState(1);
+  const [serverFilePage, setServerFilePage] = useState(1);
+  const [queuePage, setQueuePage] = useState(1);
+  const [queuePageSize, setQueuePageSize] = useState<100 | 250 | 500>(100);
+  const BROWSER_PAGE_SIZE = 100;
+
   const isFr = settings.language === 'fr';
   const skipRule: SkipProcessedConfig = settings.skipProcessed || {
     enabled: true,
@@ -206,7 +213,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
       const resp = await fetch('/api/navidrome/albums', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'alphabeticalByName', size: 120 }),
+        body: JSON.stringify({ type: 'alphabeticalByName', size: 500 }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Failed to load albums.');
@@ -276,6 +283,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
       setServerCurrentPath(data.currentPath || '');
       setServerDirs(data.directories || []);
       setServerFiles(data.files || []);
+      setServerFilePage(1);
       setSelectedServerDirs(new Set());
       setSelectedServerFiles(new Set());
     } catch (err) {
@@ -303,6 +311,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
       if (!resp.ok) throw new Error(data.error);
       const songs: SubsonicSong[] = data.songs || [];
       setNavSongs(songs);
+      setNavSongPage(1);
       setSelectedNavSongs(
         new Set(songs.filter((s) => !(skipRule.enabled && checkNavSongSkip(s).matched)).map((s) => s.id))
       );
@@ -326,6 +335,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
       if (!resp.ok) throw new Error(data.error);
       const songs: SubsonicSong[] = data.songs || [];
       setNavSongs(songs);
+      setNavSongPage(1);
       setSelectedNavSongs(
         new Set(songs.filter((s) => !(skipRule.enabled && checkNavSongSkip(s).matched)).map((s) => s.id))
       );
@@ -355,6 +365,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
         setSelectedNavContainers(new Set());
       }
       setNavSongs(songs);
+      setNavSongPage(1);
       setSelectedNavSongs(
         new Set(songs.filter((s) => !(skipRule.enabled && checkNavSongSkip(s).matched)).map((s) => s.id))
       );
@@ -373,12 +384,13 @@ export const ImportPage: React.FC<ImportPageProps> = ({
       const resp = await fetch('/api/navidrome/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: navQuery, songCount: 200 }),
+        body: JSON.stringify({ query: navQuery, songCount: 1500 }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error);
       const songs: SubsonicSong[] = data.songs || [];
       setNavSongs(songs);
+      setNavSongPage(1);
       setSelectedNavSongs(
         new Set(songs.filter((s) => !(skipRule.enabled && checkNavSongSkip(s).matched)).map((s) => s.id))
       );
@@ -409,44 +421,55 @@ export const ImportPage: React.FC<ImportPageProps> = ({
     const sep = rootMap.includes('\\') ? '\\' : '/';
     const rootBase = rootMap.split(/[\\/]/).filter(Boolean).pop()?.toLowerCase() || '';
 
-    // Verify which Navidrome paths actually exist on local disk / mounted NAS share
+    // Verify which Navidrome paths actually exist on local disk / mounted NAS share (chunked for 1,000+ track playlists)
     const resolvedMap = new Map<string, { filePath: string | null; foundOnDisk: boolean }>();
     let resolveCalled = false;
     let checkedRoots: string[] = [];
     let rootsReport: string[] = [];
     let indexedCount = 0;
+    const RESOLVE_CHUNK = 250;
     try {
-      const resp = await fetch('/api/fs/resolve-paths', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rootHint: rootMap || undefined,
-          items: songsToImport.map((s) => ({
-            id: s.id,
-            navPath: s.path || '',
-            title: s.title || '',
-            artist: s.artist || '',
-            album: s.album || '',
-          })),
-        }),
-      });
-      if (resp.ok) {
-        resolveCalled = true;
-        const data = (await resp.json()) as {
-          resolved?: Array<{ id: string; filePath: string | null; foundOnDisk: boolean }>;
-          checkedRoots?: string[];
-          rootsReport?: string[];
-          indexedCount?: number;
-        };
-        checkedRoots = data.checkedRoots || [];
-        rootsReport = data.rootsReport || [];
-        indexedCount = data.indexedCount || 0;
-        for (const r of data.resolved || []) {
-          resolvedMap.set(r.id, { filePath: r.filePath, foundOnDisk: r.foundOnDisk });
+      for (let i = 0; i < songsToImport.length; i += RESOLVE_CHUNK) {
+        const chunk = songsToImport.slice(i, i + RESOLVE_CHUNK);
+        setBusyMessage(
+          isFr
+            ? `Résolution sur disque local : ${Math.min(i + chunk.length, songsToImport.length)} / ${songsToImport.length} piste(s)...`
+            : `Resolving tracks on local disk: ${Math.min(i + chunk.length, songsToImport.length)} / ${songsToImport.length}...`
+        );
+        const resp = await fetch('/api/fs/resolve-paths', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rootHint: rootMap || undefined,
+            items: chunk.map((s) => ({
+              id: s.id,
+              navPath: s.path || '',
+              title: s.title || '',
+              artist: s.artist || '',
+              album: s.album || '',
+            })),
+          }),
+        });
+        if (resp.ok) {
+          resolveCalled = true;
+          const data = (await resp.json()) as {
+            resolved?: Array<{ id: string; filePath: string | null; foundOnDisk: boolean }>;
+            checkedRoots?: string[];
+            rootsReport?: string[];
+            indexedCount?: number;
+          };
+          checkedRoots = data.checkedRoots || checkedRoots;
+          rootsReport = data.rootsReport || rootsReport;
+          indexedCount = data.indexedCount || indexedCount;
+          for (const r of data.resolved || []) {
+            resolvedMap.set(r.id, { filePath: r.filePath, foundOnDisk: r.foundOnDisk });
+          }
         }
       }
     } catch {
       // Fall back to deterministic path join below
+    } finally {
+      setBusyMessage(null);
     }
 
     let missingOnDiskCount = 0;
@@ -512,16 +535,16 @@ export const ImportPage: React.FC<ImportPageProps> = ({
         bitrate: s.bitRate,
         formatLabel: (s.suffix || ext.replace('.', '')).toUpperCase(),
         existingTags: {
-          title: s.title || '',
-          artist: s.artist || '',
-          album: s.album || '',
+          title: sanitizePlaceholderTag(s.title),
+          artist: sanitizePlaceholderTag(s.artist),
+          album: sanitizePlaceholderTag(s.album),
           year: s.year ? String(s.year) : '',
-          trackNumber: s.track ? String(s.track) : '',
-          trackId: s.id,
+          trackNumber: s.track && s.track > 0 ? String(s.track) : '',
+          trackId: '',
           bpm: s.bpm ? String(s.bpm) : '',
           initialKey: '',
           camelotKey: '',
-          genre: s.genre || '',
+          genre: sanitizePlaceholderTag(s.genre),
           mood: '',
           comment: '',
         },
@@ -785,16 +808,16 @@ export const ImportPage: React.FC<ImportPageProps> = ({
         sampleRate: e.tags.sampleRate,
         formatLabel: e.extension.replace('.', '').toUpperCase(),
         existingTags: {
-          title: e.tags.title || '',
-          artist: e.tags.artist || '',
-          album: e.tags.album || '',
+          title: sanitizePlaceholderTag(e.tags.title),
+          artist: sanitizePlaceholderTag(e.tags.artist),
+          album: sanitizePlaceholderTag(e.tags.album),
           year: e.tags.year || '',
-          trackNumber: e.tags.trackNumber || '',
+          trackNumber: e.tags.trackNumber && !/^0+$/.test(e.tags.trackNumber) ? e.tags.trackNumber : '',
           trackId: '',
           bpm: e.tags.bpm || '',
           initialKey: e.tags.initialKey || '',
           camelotKey: cam.camelot !== '--' ? cam.camelot : '',
-          genre: e.tags.genre || '',
+          genre: sanitizePlaceholderTag(e.tags.genre),
           mood: '',
           comment: e.tags.comment || '',
         },
@@ -926,36 +949,83 @@ export const ImportPage: React.FC<ImportPageProps> = ({
     }
   };
 
-  const processedInStaged = tracks.filter((t) => t.source !== 'reference' && matchesSkipRule(t, skipRule).matched);
-  const processedStagedIds = new Set(processedInStaged.map((t) => t.id));
+  const processedInStaged = useMemo(
+    () => tracks.filter((t) => t.source !== 'reference' && matchesSkipRule(t, skipRule).matched),
+    [tracks, skipRule]
+  );
+  const processedStagedIds = useMemo(
+    () => new Set(processedInStaged.map((t) => t.id)),
+    [processedInStaged]
+  );
 
-  const visibleNavSongs =
-    skipRule.enabled && skipRule.action === 'exclude'
-      ? navSongs.filter((s) => !checkNavSongSkip(s).matched)
-      : navSongs;
+  const visibleNavSongs = useMemo(
+    () =>
+      skipRule.enabled && skipRule.action === 'exclude'
+        ? navSongs.filter((s) => !checkNavSongSkip(s).matched)
+        : navSongs,
+    [navSongs, skipRule, checkNavSongSkip]
+  );
 
-  const visibleServerFiles =
-    skipRule.enabled && skipRule.action === 'exclude'
-      ? serverFiles.filter((f) => !checkServerFileSkip(f).matched)
-      : serverFiles;
+  const navSongTotalPages = Math.max(1, Math.ceil(visibleNavSongs.length / BROWSER_PAGE_SIZE));
+  const safeNavSongPage = Math.min(navSongPage, navSongTotalPages);
+  const pagedNavSongs = useMemo(
+    () =>
+      visibleNavSongs.slice(
+        (safeNavSongPage - 1) * BROWSER_PAGE_SIZE,
+        safeNavSongPage * BROWSER_PAGE_SIZE
+      ),
+    [visibleNavSongs, safeNavSongPage]
+  );
 
-  const filteredTracks = tracks.filter((t) => {
-    if (!searchFilter.trim()) return true;
+  const visibleServerFiles = useMemo(
+    () =>
+      skipRule.enabled && skipRule.action === 'exclude'
+        ? serverFiles.filter((f) => !checkServerFileSkip(f).matched)
+        : serverFiles,
+    [serverFiles, skipRule, checkServerFileSkip]
+  );
+
+  const serverFileTotalPages = Math.max(1, Math.ceil(visibleServerFiles.length / BROWSER_PAGE_SIZE));
+  const safeServerFilePage = Math.min(serverFilePage, serverFileTotalPages);
+  const pagedServerFiles = useMemo(
+    () =>
+      visibleServerFiles.slice(
+        (safeServerFilePage - 1) * BROWSER_PAGE_SIZE,
+        safeServerFilePage * BROWSER_PAGE_SIZE
+      ),
+    [visibleServerFiles, safeServerFilePage]
+  );
+
+  const filteredTracks = useMemo(() => {
+    if (!searchFilter.trim()) return tracks;
     const q = searchFilter.toLowerCase();
-    return (
-      t.originalFilename.toLowerCase().includes(q) ||
-      t.existingTags.title.toLowerCase().includes(q) ||
-      t.existingTags.artist.toLowerCase().includes(q) ||
-      t.existingTags.album.toLowerCase().includes(q) ||
-      t.directoryPath.toLowerCase().includes(q)
+    return tracks.filter(
+      (t) =>
+        t.originalFilename.toLowerCase().includes(q) ||
+        t.existingTags.title.toLowerCase().includes(q) ||
+        t.existingTags.artist.toLowerCase().includes(q) ||
+        t.existingTags.album.toLowerCase().includes(q) ||
+        t.directoryPath.toLowerCase().includes(q)
     );
-  });
+  }, [tracks, searchFilter]);
+
+  const queueTotalPages = Math.max(1, Math.ceil(filteredTracks.length / queuePageSize));
+  const safeQueuePage = Math.min(queuePage, queueTotalPages);
+  const pagedFilteredTracks = useMemo(
+    () =>
+      filteredTracks.slice(
+        (safeQueuePage - 1) * queuePageSize,
+        safeQueuePage * queuePageSize
+      ),
+    [filteredTracks, safeQueuePage, queuePageSize]
+  );
 
   const allFilteredSelected =
     filteredTracks.length > 0 && filteredTracks.every((t) => selectedIds.has(t.id));
 
-  const unlinkedNavTracks = tracks.filter(
-    (t) => t.source === 'navidrome' && !t.filePath && !t.fileHandle
+  const unlinkedNavTracks = useMemo(
+    () => tracks.filter((t) => t.source === 'navidrome' && !t.filePath && !t.fileHandle),
+    [tracks]
   );
 
   const handleBatchLinkNavidromeFolder = async () => {
@@ -1586,7 +1656,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
                       </div>
                     </div>
                     <div className="max-h-48 overflow-y-auto border border-slate-800/80 rounded-lg divide-y divide-slate-800/50 bg-[#0B0E14]">
-                      {visibleNavSongs.map((s) => {
+                      {pagedNavSongs.map((s) => {
                         const checked = selectedNavSongs.has(s.id);
                         const skipInfo = checkNavSongSkip(s);
                         return (
@@ -1638,6 +1708,36 @@ export const ImportPage: React.FC<ImportPageProps> = ({
                         );
                       })}
                     </div>
+                    {navSongTotalPages > 1 && (
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                        <span>
+                          {(safeNavSongPage - 1) * BROWSER_PAGE_SIZE + 1}–
+                          {Math.min(safeNavSongPage * BROWSER_PAGE_SIZE, visibleNavSongs.length)} /{' '}
+                          {visibleNavSongs.length}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={safeNavSongPage <= 1}
+                            onClick={() => setNavSongPage((p) => Math.max(1, p - 1))}
+                            className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+                          >
+                            ‹
+                          </button>
+                          <span className="px-1.5">
+                            {safeNavSongPage}/{navSongTotalPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={safeNavSongPage >= navSongTotalPages}
+                            onClick={() => setNavSongPage((p) => Math.min(navSongTotalPages, p + 1))}
+                            className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+                          >
+                            ›
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </>
@@ -1759,7 +1859,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
                       </div>
                     );
                   })}
-                  {visibleServerFiles.map((f) => {
+                  {pagedServerFiles.map((f) => {
                     const checked = selectedServerFiles.has(f.filePath);
                     const skipInfo = checkServerFileSkip(f);
                     return (
@@ -1811,6 +1911,36 @@ export const ImportPage: React.FC<ImportPageProps> = ({
                     );
                   })}
                 </div>
+                {serverFileTotalPages > 1 && (
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                    <span>
+                      {(safeServerFilePage - 1) * BROWSER_PAGE_SIZE + 1}–
+                      {Math.min(safeServerFilePage * BROWSER_PAGE_SIZE, visibleServerFiles.length)} /{' '}
+                      {visibleServerFiles.length}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={safeServerFilePage <= 1}
+                        onClick={() => setServerFilePage((p) => Math.max(1, p - 1))}
+                        className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+                      >
+                        ‹
+                      </button>
+                      <span className="px-1.5">
+                        {safeServerFilePage}/{serverFileTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeServerFilePage >= serverFileTotalPages}
+                        onClick={() => setServerFilePage((p) => Math.min(serverFileTotalPages, p + 1))}
+                        className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+                      >
+                        ›
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap gap-2">
                   {(selectedServerDirs.size > 0 || selectedServerFiles.size > 0) && (
@@ -1917,7 +2047,10 @@ export const ImportPage: React.FC<ImportPageProps> = ({
             <input
               type="text"
               value={searchFilter}
-              onChange={(e) => setSearchFilter(e.target.value)}
+              onChange={(e) => {
+                setSearchFilter(e.target.value);
+                setQueuePage(1);
+              }}
               placeholder={
                 isFr ? 'Filtrer par titre, artiste, fichier, dossier...' : 'Filter by title, artist, filename, folder...'
               }
@@ -1972,7 +2105,7 @@ export const ImportPage: React.FC<ImportPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 text-xs">
-                {filteredTracks.map((t) => {
+                {pagedFilteredTracks.map((t) => {
                   const checked = selectedIds.has(t.id);
                   const isPlaying = activeTrackId === t.id;
                   const skipInfo = t.source !== 'reference' ? matchesSkipRule(t, skipRule) : { matched: false, reason: '', status: null };
@@ -2068,6 +2201,48 @@ export const ImportPage: React.FC<ImportPageProps> = ({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {filteredTracks.length > 100 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-mono">
+            <span>
+              {(safeQueuePage - 1) * queuePageSize + 1}–
+              {Math.min(safeQueuePage * queuePageSize, filteredTracks.length)} / {filteredTracks.length}{' '}
+              {isFr ? 'pistes affichées' : 'shown'}
+            </span>
+            <div className="flex items-center gap-2">
+              <select
+                value={queuePageSize}
+                onChange={(e) => {
+                  setQueuePageSize(Number(e.target.value) as 100 | 250 | 500);
+                  setQueuePage(1);
+                }}
+                className="px-2 py-1 rounded bg-[#0B0E14] border border-slate-800 text-slate-200 text-xs"
+              >
+                <option value={100}>100 / page</option>
+                <option value={250}>250 / page</option>
+                <option value={500}>500 / page</option>
+              </select>
+              <button
+                type="button"
+                disabled={safeQueuePage <= 1}
+                onClick={() => setQueuePage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+              >
+                ‹
+              </button>
+              <span>
+                {safeQueuePage} / {queueTotalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safeQueuePage >= queueTotalPages}
+                onClick={() => setQueuePage((p) => Math.min(queueTotalPages, p + 1))}
+                className="px-2.5 py-1 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+              >
+                ›
+              </button>
+            </div>
           </div>
         )}
       </section>

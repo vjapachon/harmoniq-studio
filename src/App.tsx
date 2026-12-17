@@ -8,6 +8,11 @@ import { PlayerBar } from './components/PlayerBar';
 import { analyzeRealtimeBuffer, RealtimeEssentiaFrame } from './services/essentiaEngine';
 import { generateRekordboxXml } from './utils/rekordboxXml';
 import { evaluateTrackRenamePlan, matchesSkipRule } from './utils/renamer';
+import {
+  clearWorkbenchSession,
+  loadWorkbenchSession,
+  saveWorkbenchSession,
+} from './utils/sessionStore';
 
 const SETTINGS_STORAGE_KEY = 'harmoniq_studio_settings_v1';
 
@@ -34,7 +39,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     smartSkipExisting: true,
   },
   renameConfig: {
-    template: '{camelot} - {bpm} - {track} - {id} - {artist} - {album} - {year} - {title}',
+    template: '{camelot} - {bpm} - {track} - {artist} - {album} - {year} - {title}',
     trackPadding: 2,
     bpmRound: 'integer',
     sanitizeChars: true,
@@ -59,6 +64,14 @@ function loadInitialSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const legacyDefaultTpl = '{camelot} - {bpm} - {track} - {id} - {artist} - {album} - {year} - {title}';
+    const loadedRename = {
+      ...DEFAULT_SETTINGS.renameConfig,
+      ...(parsed.renameConfig || {}),
+    };
+    if (loadedRename.template === legacyDefaultTpl) {
+      loadedRename.template = DEFAULT_SETTINGS.renameConfig.template;
+    }
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
@@ -71,10 +84,7 @@ function loadInitialSettings(): AppSettings {
         ...DEFAULT_SETTINGS.scanOptions,
         ...(parsed.scanOptions || {}),
       },
-      renameConfig: {
-        ...DEFAULT_SETTINGS.renameConfig,
-        ...(parsed.renameConfig || {}),
-      },
+      renameConfig: loadedRename,
       skipProcessed: {
         enabled: DEFAULT_SETTINGS.skipProcessed!.enabled,
         criteria: DEFAULT_SETTINGS.skipProcessed!.criteria,
@@ -108,6 +118,24 @@ export default function App() {
 
   const isFr = settings.language === 'fr';
 
+  const sessionHydratedRef = useRef(false);
+  const userMutatedBeforeHydrateRef = useRef(false);
+  const latestSessionRef = useRef({
+    page,
+    activeTrackId,
+    selectedIds,
+    stagedTracks,
+    processingTracks,
+  });
+
+  latestSessionRef.current = {
+    page,
+    activeTrackId,
+    selectedIds,
+    stagedTracks,
+    processingTracks,
+  };
+
   // Persist non-secret preferences locally
   useEffect(() => {
     try {
@@ -120,6 +148,60 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [settings]);
+
+  // Restore staged/processing queues + Essentia scan results after browser refresh or idle tab reload
+  useEffect(() => {
+    let cancelled = false;
+    void loadWorkbenchSession().then((saved) => {
+      if (cancelled || userMutatedBeforeHydrateRef.current) {
+        sessionHydratedRef.current = true;
+        return;
+      }
+      if (saved && (saved.stagedTracks.length > 0 || saved.processingTracks.length > 0)) {
+        setStagedTracks(saved.stagedTracks);
+        setProcessingTracks(saved.processingTracks);
+        setSelectedIds(new Set(saved.selectedIds));
+        if (saved.page) setPage(saved.page);
+        if (saved.activeTrackId) setActiveTrackId(saved.activeTrackId);
+      }
+      sessionHydratedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced auto-save to IndexedDB + immediate flush on tab hide/close
+  useEffect(() => {
+    if (!sessionHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void saveWorkbenchSession({
+        page,
+        activeTrackId,
+        selectedIds,
+        stagedTracks,
+        processingTracks,
+      });
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [page, activeTrackId, selectedIds, stagedTracks, processingTracks]);
+
+  useEffect(() => {
+    const flushSession = () => {
+      if (!sessionHydratedRef.current) return;
+      const snap = latestSessionRef.current;
+      void saveWorkbenchSession(snap);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushSession();
+    };
+    window.addEventListener('pagehide', flushSession);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushSession);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
 
   // Sync server /api/health on mount & re-register user-added serverRoots
   useEffect(() => {
@@ -225,6 +307,7 @@ export default function App() {
   useEffect(() => stopMic, [stopMic]);
 
   const handleAddTracks = (newTracks: AudioTrackItem[]) => {
+    userMutatedBeforeHydrateRef.current = true;
     const trackKey = (t: AudioTrackItem) =>
       t.filePath
         ? `path:${t.filePath.toLowerCase()}`
@@ -299,17 +382,25 @@ export default function App() {
   };
 
   const handleClearStagedTracks = () => {
+    userMutatedBeforeHydrateRef.current = true;
     setStagedTracks([]);
     setSelectedIds(new Set());
     if (activeTrackId && !processingTracks.some((p) => p.id === activeTrackId)) {
       setActiveTrackId(null);
     }
+    if (processingTracks.length === 0) {
+      void clearWorkbenchSession();
+    }
   };
 
   const handleClearProcessingTracks = () => {
+    userMutatedBeforeHydrateRef.current = true;
     setProcessingTracks([]);
     if (activeTrackId && !stagedTracks.some((s) => s.id === activeTrackId)) {
       setActiveTrackId(null);
+    }
+    if (stagedTracks.length === 0) {
+      void clearWorkbenchSession();
     }
   };
 
@@ -322,6 +413,7 @@ export default function App() {
   };
 
   const handleSendToProcessing = () => {
+    userMutatedBeforeHydrateRef.current = true;
     const chosen =
       selectedIds.size > 0
         ? stagedTracks.filter((t) => selectedIds.has(t.id))
@@ -345,7 +437,10 @@ export default function App() {
 
   const handleUpdateTrack = useCallback((id: string, patch: Partial<AudioTrackItem>) => {
     setProcessingTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
-    setStagedTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+    // Skip re-cloning stagedTracks on intermediate progress ticks; mirror final results/errors/tags
+    if (patch.scanStatus !== 'scanning') {
+      setStagedTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+    }
   }, []);
 
   const handleAddCuePoint = useCallback((trackId: string, cue: CuePoint) => {

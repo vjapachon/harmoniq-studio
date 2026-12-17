@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -69,6 +69,8 @@ export const ProcessPage: React.FC<ProcessPageProps> = ({
   const [selfTestResult, setSelfTestResult] = useState<{ ok: boolean; logs: string[] } | null>(null);
   const [isTestingWasm, setIsTestingWasm] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [queuePage, setQueuePage] = useState(1);
+  const QUEUE_PAGE_SIZE = 100;
   const cancelRef = useRef(false);
 
   const isFr = settings.language === 'fr';
@@ -80,9 +82,19 @@ export const ProcessPage: React.FC<ProcessPageProps> = ({
   };
   const smartSkipEnabled = opts.smartSkipExisting !== false;
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0] || null;
-  const doneCount = tracks.filter((t) => t.scanStatus === 'done').length;
-  const alreadyProcessedTracks = tracks.filter(
-    (t) => t.source !== 'reference' && matchesSkipRule(t, skipRule).matched
+  const doneCount = useMemo(
+    () => tracks.filter((t) => t.scanStatus === 'done').length,
+    [tracks]
+  );
+  const alreadyProcessedTracks = useMemo(
+    () => tracks.filter((t) => t.source !== 'reference' && matchesSkipRule(t, skipRule).matched),
+    [tracks, skipRule]
+  );
+  const totalQueuePages = Math.max(1, Math.ceil(tracks.length / QUEUE_PAGE_SIZE));
+  const safeQueuePage = Math.min(queuePage, totalQueuePages);
+  const pagedTracks = useMemo(
+    () => tracks.slice((safeQueuePage - 1) * QUEUE_PAGE_SIZE, safeQueuePage * QUEUE_PAGE_SIZE),
+    [tracks, safeQueuePage]
   );
 
   const toggleOpt = (key: keyof ScanOptionsConfig) => {
@@ -573,7 +585,7 @@ export const ProcessPage: React.FC<ProcessPageProps> = ({
             </div>
           ) : (
             <div className="max-h-[540px] overflow-y-auto divide-y divide-slate-800/60 border border-slate-800/80 rounded-lg bg-[#0B0E14]">
-              {tracks.map((t) => {
+              {pagedTracks.map((t) => {
                 const isSelected = activeTrack?.id === t.id;
                 const skipInfo = t.source !== 'reference' ? matchesSkipRule(t, skipRule) : { matched: false, reason: '', status: null };
                 return (
@@ -722,6 +734,35 @@ export const ProcessPage: React.FC<ProcessPageProps> = ({
                   </div>
                 );
               })}
+            </div>
+          )}
+          {tracks.length > QUEUE_PAGE_SIZE && (
+            <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono pt-1">
+              <span>
+                {(safeQueuePage - 1) * QUEUE_PAGE_SIZE + 1}–
+                {Math.min(safeQueuePage * QUEUE_PAGE_SIZE, tracks.length)} / {tracks.length}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeQueuePage <= 1}
+                  onClick={() => setQueuePage((p) => Math.max(1, p - 1))}
+                  className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+                >
+                  ‹
+                </button>
+                <span>
+                  {safeQueuePage}/{totalQueuePages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeQueuePage >= totalQueuePages}
+                  onClick={() => setQueuePage((p) => Math.min(totalQueuePages, p + 1))}
+                  className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 disabled:opacity-40 hover:text-white"
+                >
+                  ›
+                </button>
+              </div>
             </div>
           )}
         </section>
