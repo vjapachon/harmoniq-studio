@@ -1,0 +1,6 @@
+{
+  "name": "Harmoniq Studio — Essentia & Navidrome DJ Workbench",
+  "description": "Browser-based audio analysis, Essentia.js DSP metering and tagging, Navidrome library integration, smart ID3/FLAC/WAV metadata merging, and auto-renaming workbench for DJs.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
