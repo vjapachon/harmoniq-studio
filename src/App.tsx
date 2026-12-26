@@ -535,9 +535,17 @@ export default function App() {
               e.preventDefault();
               setPage('import');
             }}
-            className="font-display text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
-            Harmoniq Studio
+            <span className="font-mono text-xs text-amber-400 tracking-tighter">&gt;&gt;&gt;---</span>
+            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-100">
+              Harmoniq-Studio
+            </span>
+            <span className="font-mono text-xs text-amber-400 tracking-tighter">---&gt;</span>
+            <span className="font-mono text-[11px] font-semibold text-amber-300">Beta 0.9</span>
+            <span className="hidden sm:inline font-mono text-[11px] text-slate-400">
+              By Apachon 2k25-26
+            </span>
           </a>
 
           {/* Zone 2: 4 Single-line Navigation Links */}
